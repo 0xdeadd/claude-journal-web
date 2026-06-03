@@ -1,0 +1,15 @@
+/node_modules
+/.next
+/out
+/build
+*.log
+.DS_Store
+.env*
+next-env.d.ts
+
+# Never commit personal journal data, even if a copy lands in the repo by accident.
+.journal/
+entries/
+corrections.md
+[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*.md
+/config.json
