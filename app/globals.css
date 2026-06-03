@@ -110,6 +110,8 @@ html, body {
   transition: all 0.2s ease;
 }
 .mode-pill.active { background: var(--accent-soft); color: var(--accent); }
+.pill-dot { display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: var(--accent); vertical-align: middle; animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
 .topbar .actions { display: flex; gap: 8px; }
 .btn {
   border: 1px solid var(--line);
@@ -125,6 +127,8 @@ html, body {
 .btn:hover { color: var(--text); border-color: var(--accent); }
 .btn.primary { background: var(--accent); color: #1a1206; border-color: var(--accent); }
 .btn.primary:hover { filter: brightness(1.08); }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--faint); }
+.btn.ghost:hover { color: var(--danger); border-color: var(--line); }
 .btn:disabled { opacity: 0.5; cursor: default; }
 
 /* Transcript */

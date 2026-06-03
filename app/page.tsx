@@ -6,7 +6,9 @@ import remarkGfm from "remark-gfm"
 
 type Mode = "journal" | "therapy"
 type Role = "you" | "claude"
-type Msg = { id: number; role: Role; text: string; error?: string }
+type Msg = { id: string; role: Role; text: string; error?: string }
+type Threads = Record<Mode, Msg[]>
+type Sessions = Record<Mode, string | undefined>
 type Brain = { journalRoot: string; correctionsCount: number; entries: { name: string; title: string }[] }
 type Ev =
   | { type: "session"; sessionId: string }
@@ -19,20 +21,25 @@ const GREETING: Record<Mode, string> = {
   therapy: "What's going on?",
 }
 
-let uid = 0
+const LS_THREADS = "claude-journal-web/threads"
+const LS_SESSIONS = "claude-journal-web/sessions"
+const MAX_PER_MODE = 200
 
 export default function Page() {
   const [mode, setMode] = useState<Mode>("journal")
-  const [messages, setMessages] = useState<Msg[]>([])
+  const [threads, setThreads] = useState<Threads>({ journal: [], therapy: [] })
   const [input, setInput] = useState("")
   const [busy, setBusy] = useState(false)
-  const [sessionId, setSessionId] = useState<string | undefined>()
+  const [streamingId, setStreamingId] = useState<string | null>(null)
+  const [streamingMode, setStreamingMode] = useState<Mode | null>(null)
   const [brain, setBrain] = useState<Brain | null>(null)
   const [modal, setModal] = useState<null | "entry" | "correction">(null)
+  const [hydrated, setHydrated] = useState(false)
+  const [storageWarning, setStorageWarning] = useState("")
   const scrollRef = useRef<HTMLDivElement>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
-  const reqRef = useRef(0)
-  const abortRef = useRef<AbortController | null>(null)
+  const sessionsRef = useRef<Sessions>({ journal: undefined, therapy: undefined })
+  const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const refreshBrain = useCallback(async () => {
     try {
@@ -47,45 +54,93 @@ export default function Page() {
     refreshBrain()
   }, [refreshBrain])
 
+  // Rehydrate threads + sessions from the browser so nothing is lost on reload.
+  useEffect(() => {
+    try {
+      const t = localStorage.getItem(LS_THREADS)
+      if (t) {
+        const parsed = JSON.parse(t) as Threads
+        if (parsed && Array.isArray(parsed.journal) && Array.isArray(parsed.therapy)) {
+          setThreads(parsed)
+        }
+      }
+      const s = localStorage.getItem(LS_SESSIONS)
+      if (s) {
+        const ps = JSON.parse(s)
+        if (ps && typeof ps === "object" && !Array.isArray(ps)) {
+          sessionsRef.current = {
+            journal: typeof ps.journal === "string" ? ps.journal : undefined,
+            therapy: typeof ps.therapy === "string" ? ps.therapy : undefined,
+          }
+        }
+      }
+    } catch {
+      /* ignore corrupt storage */
+    } finally {
+      setHydrated(true)
+    }
+  }, [])
+
+  // Persist threads (debounced) once hydration has committed, so the initial empty
+  // state can never clobber a saved conversation. Caps history and surfaces quota
+  // failures instead of silently dropping writes.
+  useEffect(() => {
+    if (!hydrated) return
+    if (persistTimer.current) clearTimeout(persistTimer.current)
+    persistTimer.current = setTimeout(() => {
+      const trimmed: Threads = {
+        journal: threads.journal.slice(-MAX_PER_MODE),
+        therapy: threads.therapy.slice(-MAX_PER_MODE),
+      }
+      try {
+        localStorage.setItem(LS_THREADS, JSON.stringify(trimmed))
+        setStorageWarning("")
+      } catch {
+        try {
+          const small: Threads = { journal: threads.journal.slice(-40), therapy: threads.therapy.slice(-40) }
+          localStorage.setItem(LS_THREADS, JSON.stringify(small))
+          setStorageWarning("Browser storage is full. Older messages are no longer being saved. Use + entry to keep this conversation.")
+        } catch {
+          setStorageWarning("Browser storage is full. This conversation is NOT being saved. Use + entry now to keep it.")
+        }
+      }
+    }, 500)
+    return () => {
+      if (persistTimer.current) clearTimeout(persistTimer.current)
+    }
+  }, [threads, hydrated])
+
   useEffect(() => {
     const el = scrollRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [messages])
+  }, [threads, mode])
 
-  // Switching modes starts a fresh session and cancels any in-flight stream so
-  // its late events cannot revive the previous mode's session.
-  function switchMode(m: Mode) {
-    if (m === mode) return
-    reqRef.current++
-    abortRef.current?.abort()
-    setMode(m)
-    setMessages([])
-    setSessionId(undefined)
-  }
+  const current = threads[mode]
 
   async function send() {
     const prompt = input.trim()
     if (!prompt || busy) return
+    const sendMode = mode // an in-flight reply lands in this mode's thread even if you switch view
     setInput("")
     if (composerRef.current) composerRef.current.style.height = "auto"
     setBusy(true)
+    setStreamingMode(sendMode)
 
-    const myReq = ++reqRef.current
-    const ctrl = new AbortController()
-    abortRef.current?.abort()
-    abortRef.current = ctrl
-
-    const youId = ++uid
-    const aiId = ++uid
-    setMessages((p) => [...p, { id: youId, role: "you", text: prompt }, { id: aiId, role: "claude", text: "" }])
-    const update = (fn: (m: Msg) => Msg) => setMessages((p) => p.map((m) => (m.id === aiId ? fn(m) : m)))
+    const youId = crypto.randomUUID()
+    const aiId = crypto.randomUUID()
+    setStreamingId(aiId)
+    setThreads((p) => ({
+      ...p,
+      [sendMode]: [...p[sendMode], { id: youId, role: "you", text: prompt }, { id: aiId, role: "claude", text: "" }],
+    }))
+    const update = (fn: (m: Msg) => Msg) =>
+      setThreads((p) => ({ ...p, [sendMode]: p[sendMode].map((m) => (m.id === aiId ? fn(m) : m)) }))
 
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt, mode, resume: sessionId }),
-        signal: ctrl.signal,
+        body: JSON.stringify({ prompt, mode: sendMode, resume: sessionsRef.current[sendMode] }),
       })
       if (!res.ok || !res.body) throw new Error(`request failed (${res.status})`)
 
@@ -108,9 +163,14 @@ export default function Page() {
             } catch {
               continue
             }
-            if (reqRef.current !== myReq) continue // superseded by a newer send or mode switch
-            if (ev.type === "session") setSessionId(ev.sessionId)
-            else if (ev.type === "delta") update((m) => ({ ...m, text: m.text + ev.text }))
+            if (ev.type === "session") {
+              sessionsRef.current[sendMode] = ev.sessionId
+              try {
+                localStorage.setItem(LS_SESSIONS, JSON.stringify(sessionsRef.current))
+              } catch {
+                /* ignore */
+              }
+            } else if (ev.type === "delta") update((m) => ({ ...m, text: m.text + ev.text }))
             else if (ev.type === "error") update((m) => ({ ...m, error: friendlyError(ev.message) }))
           }
         }
@@ -118,11 +178,23 @@ export default function Page() {
         reader.releaseLock()
       }
     } catch (e) {
-      if (!ctrl.signal.aborted && reqRef.current === myReq) {
-        update((m) => ({ ...m, error: e instanceof Error ? e.message : String(e) }))
-      }
+      update((m) => ({ ...m, error: e instanceof Error ? e.message : String(e) }))
     } finally {
-      if (reqRef.current === myReq) setBusy(false)
+      setBusy(false)
+      setStreamingId(null)
+      setStreamingMode(null)
+    }
+  }
+
+  function clearThread() {
+    if (busy) return
+    if (current.length && !confirm(`Clear the ${mode} conversation? Saved entries are not affected.`)) return
+    setThreads((p) => ({ ...p, [mode]: [] }))
+    sessionsRef.current[mode] = undefined
+    try {
+      localStorage.setItem(LS_SESSIONS, JSON.stringify(sessionsRef.current))
+    } catch {
+      /* ignore */
     }
   }
 
@@ -133,8 +205,7 @@ export default function Page() {
     }
   }
 
-  const transcript = messages.map((m) => `${m.role}: ${m.text}`).join("\n\n")
-  const lastId = messages.length ? messages[messages.length - 1].id : -1
+  const transcript = current.map((m) => `${m.role}: ${m.text}`).join("\n\n")
 
   return (
     <div className="app" data-mode={mode}>
@@ -176,15 +247,20 @@ export default function Page() {
       <main className="main">
         <div className="topbar">
           <div className="modes">
-            <button className={`mode-pill ${mode === "journal" ? "active" : ""}`} onClick={() => switchMode("journal")}>
+            <button className={`mode-pill ${mode === "journal" ? "active" : ""}`} onClick={() => setMode("journal")}>
               journal
+              {streamingMode === "journal" && mode !== "journal" && <span className="pill-dot" title="replying" />}
             </button>
-            <button className={`mode-pill ${mode === "therapy" ? "active" : ""}`} onClick={() => switchMode("therapy")}>
+            <button className={`mode-pill ${mode === "therapy" ? "active" : ""}`} onClick={() => setMode("therapy")}>
               therapy
+              {streamingMode === "therapy" && mode !== "therapy" && <span className="pill-dot" title="replying" />}
             </button>
           </div>
           <div className="actions">
-            <button className="btn" onClick={() => setModal("entry")} disabled={!messages.length}>
+            <button className="btn ghost" onClick={clearThread} disabled={!current.length || busy} title="clear this conversation">
+              clear
+            </button>
+            <button className="btn" onClick={() => setModal("entry")} disabled={!current.length}>
               + entry
             </button>
             <button className="btn" onClick={() => setModal("correction")}>
@@ -194,7 +270,7 @@ export default function Page() {
         </div>
 
         <div className="scroll" ref={scrollRef}>
-          {messages.length === 0 ? (
+          {current.length === 0 ? (
             <div className="empty">
               <div className="big">{GREETING[mode]}</div>
               <div>
@@ -205,14 +281,14 @@ export default function Page() {
             </div>
           ) : (
             <div className="thread">
-              {messages.map((m) => (
+              {current.map((m) => (
                 <div className={`turn ${m.role}`} key={m.id}>
                   <div className="who">{m.role}</div>
                   <div className="bubble">
                     {m.role === "claude" ? (
                       <>
                         <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.text}</ReactMarkdown>
-                        {busy && m.id === lastId && !m.text && <span className="cursor" />}
+                        {m.id === streamingId && <span className="cursor" />}
                       </>
                     ) : (
                       m.text
@@ -245,7 +321,13 @@ export default function Page() {
               {busy ? "..." : "send"}
             </button>
           </div>
-          <div className="hint">Enter to send, Shift+Enter for a new line. Nothing is saved unless you click save.</div>
+          {streamingMode && streamingMode !== mode && (
+            <div className="hint">The {streamingMode} thread is still replying. Switch back to {streamingMode} to watch it, or wait here.</div>
+          )}
+          {storageWarning && <div className="errline">{storageWarning}</div>}
+          <div className="hint">
+            Enter to send, Shift+Enter for a new line. Each mode keeps its own thread, saved in this browser as you go.
+          </div>
         </div>
       </main>
 
